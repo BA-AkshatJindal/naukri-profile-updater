@@ -11,6 +11,15 @@ on:
         required: false
         default: false
         type: boolean
+      force:
+        description: "Run even if a successful execution already completed today"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: naukri-daily-updater
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -111,14 +120,17 @@ jobs:
         shell: python
         env:
           DRY_RUN_INPUT: ${{ inputs.dry_run }}
+          FORCE_INPUT: ${{ inputs.force }}
         run: |
           import os, pathlib, subprocess, sys
 
           is_win = os.name == "nt"
           venv_py = pathlib.Path(".venv") / ("Scripts/python.exe" if is_win else "bin/python")
-          cmd = [str(venv_py), "update_profile.py", "--headless", "--retries", "1"]
+          cmd = [str(venv_py), "update_profile.py", "--headless", "--retries", "2", "--once-daily"]
           if os.environ.get("DRY_RUN_INPUT", "").lower() == "true":
               cmd.append("--dry-run")
+          if os.environ.get("FORCE_INPUT", "").lower() == "true":
+              cmd.append("--force")
           raise SystemExit(subprocess.call(cmd))
 
       - name: Upload logs and failure screenshots

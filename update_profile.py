@@ -41,13 +41,21 @@ from auto_apply import NaukriJobApplier
 BASE_DIR = Path(__file__).parent.resolve()
 LOG_DIR = BASE_DIR / "logs"
 SCREENSHOTS_DIR = BASE_DIR / "screenshots"
-STATE_FILE = BASE_DIR / ".state.json"
-PROFILE_DIR = BASE_DIR / ".browser-profile"
 
 LOG_DIR.mkdir(exist_ok=True)
 SCREENSHOTS_DIR.mkdir(exist_ok=True)
 
 load_dotenv(BASE_DIR / ".env")
+
+DEFAULT_LOCAL_DATA_DIR = Path(r"C:\Users\green zone\naukri-profile-updater")
+_data_dir_env = os.getenv("NAUKRI_DATA_DIR", "").strip().strip('"').strip("'")
+DATA_DIR = (
+    Path(_data_dir_env).resolve()
+    if _data_dir_env
+    else (DEFAULT_LOCAL_DATA_DIR if (sys.platform == "win32" and DEFAULT_LOCAL_DATA_DIR.exists()) else BASE_DIR)
+)
+STATE_FILE = DATA_DIR / ".state.json"
+PROFILE_DIR = DATA_DIR / ".browser-profile"
 
 EMAIL = os.getenv("NAUKRI_EMAIL", "").strip()
 PASSWORD = os.getenv("NAUKRI_PASSWORD", "").strip()
@@ -62,6 +70,7 @@ RETRY_DELAY_SEC_ENV = int(os.getenv("RETRY_DELAY_SEC", "15"))
 RANDOM_JITTER_MAX_SEC = int(os.getenv("RANDOM_JITTER_MAX_SEC", "0"))
 SEND_NOTIFICATIONS = os.getenv("SEND_NOTIFICATIONS", "true").lower() == "true"
 AUTO_APPLY_ENABLED_ENV = os.getenv("AUTO_APPLY_ENABLED", "false").lower() == "true"
+ONCE_PER_DAY_ENV = os.getenv("ONCE_PER_DAY", "false").lower() == "true"
 
 NAUKRI_LOGIN_URL = "https://www.naukri.com/nlogin/login"
 NAUKRI_PROFILE_URL = "https://www.naukri.com/mnjuser/profile"
@@ -150,7 +159,19 @@ def save_state(state: dict):
         log.warning(f"Could not save state to {STATE_FILE}: {e}")
 
 
-LOCK_FILE = BASE_DIR / ".updater.lock"
+def already_succeeded_today(state: dict, today_str: str | None = None) -> bool:
+    """Returns True only if a live full run already finished with SUCCESS today."""
+    today = today_str or datetime.now().date().isoformat()
+    last_success_date = state.get("last_success_date")
+    if last_success_date:
+        return last_success_date == today
+    if state.get("last_status") == "SUCCESS":
+        last_run = state.get("last_run") or ""
+        return str(last_run).startswith(today)
+    return False
+
+
+LOCK_FILE = DATA_DIR / ".updater.lock"
 _lock_fh = None
 
 
@@ -350,7 +371,7 @@ class NaukriUpdater:
                 should_apply = (AUTO_APPLY_ENABLED_ENV or self.apply_only) and not self.skip_apply
                 if should_apply and not self.apply_completed:
                     applier = NaukriJobApplier(
-                        base_dir=BASE_DIR,
+                        base_dir=DATA_DIR,
                         logger=log,
                         dry_run=self.dry_run,
                         daily_limit=self.apply_limit,
@@ -379,7 +400,10 @@ class NaukriUpdater:
 
                 if overall_success and not self.dry_run:
                     state = load_state()
-                    state["last_run"] = datetime.now().isoformat()
+                    now = datetime.now()
+                    state["last_run"] = now.isoformat()
+                    if not self.apply_only:
+                        state["last_success_date"] = now.date().isoformat()
                     state["last_status"] = "SUCCESS"
                     save_state(state)
 
@@ -993,6 +1017,13 @@ def run_production(args) -> bool:
 def _run_production_locked(args) -> bool:
     clean_old_artifacts(days=14)
 
+    if (args.once_daily or ONCE_PER_DAY_ENV) and not args.force and not args.dry_run and not args.apply_only:
+        state = load_state()
+        if already_succeeded_today(state):
+            today_str = datetime.now().date().isoformat()
+            log.info(f"Already completed a successful run today ({today_str}); skipping duplicate execution.")
+            return True
+
     # Apply random jitter if configured (e.g. for scheduler runs)
     if RANDOM_JITTER_MAX_SEC > 0 and not args.dry_run:
         jitter = random.randint(0, RANDOM_JITTER_MAX_SEC)
@@ -1098,6 +1129,10 @@ def parse_args():
                         help="Skip profile updates and only run job auto-apply")
     parser.add_argument("--apply-limit", type=int, default=None,
                         help="Override daily max job applications limit")
+    parser.add_argument("--once-daily", action="store_true",
+                        help="Skip if a live full run already succeeded today")
+    parser.add_argument("--force", action="store_true",
+                        help="Force execution even if already succeeded today")
     return parser.parse_args()
 
 
