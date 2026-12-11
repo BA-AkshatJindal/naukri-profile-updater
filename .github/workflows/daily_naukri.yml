@@ -62,11 +62,6 @@ jobs:
         env:
           NAUKRI_EMAIL: ${{ secrets.NAUKRI_EMAIL }}
           NAUKRI_PASSWORD: ${{ secrets.NAUKRI_PASSWORD }}
-          SMTP_HOST: ${{ secrets.SMTP_HOST }}
-          SMTP_PORT: ${{ secrets.SMTP_PORT }}
-          SMTP_USER: ${{ secrets.SMTP_USER }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          NOTIFY_EMAIL_TO: ${{ secrets.NOTIFY_EMAIL_TO }}
         run: |
           import json, os
 
@@ -75,12 +70,6 @@ jobs:
 
           email = os.environ.get("NAUKRI_EMAIL", "")
           pwd = os.environ.get("NAUKRI_PASSWORD", "")
-          smtp_host = os.environ.get("SMTP_HOST") or "smtp.gmail.com"
-          smtp_port = os.environ.get("SMTP_PORT") or "587"
-          smtp_user = os.environ.get("SMTP_USER") or email
-          smtp_pwd = os.environ.get("SMTP_PASSWORD") or ""
-          notify_to = os.environ.get("NOTIFY_EMAIL_TO") or smtp_user or email
-          send_notifications = "true" if smtp_pwd else "false"
 
           lines = [
               f"NAUKRI_EMAIL={q(email)}",
@@ -95,12 +84,7 @@ jobs:
               "MAX_RETRIES=2",
               "RETRY_DELAY_SEC=15",
               "RANDOM_JITTER_MAX_SEC=0",
-              f"SEND_NOTIFICATIONS={send_notifications}",
-              f"SMTP_HOST={q(smtp_host)}",
-              f"SMTP_PORT={q(smtp_port)}",
-              f"SMTP_USER={q(smtp_user)}",
-              f"SMTP_PASSWORD={q(smtp_pwd)}",
-              f"NOTIFY_EMAIL_TO={q(notify_to)}",
+              "SEND_NOTIFICATIONS=false",
               "AUTO_APPLY_ENABLED=true",
               "AUTO_APPLY_DAILY_LIMIT=50",
               "AUTO_APPLY_USE_RECOMMENDED=true",
