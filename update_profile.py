@@ -26,6 +26,8 @@ import logging
 import argparse
 import subprocess
 import re
+import smtplib
+from email.message import EmailMessage
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -62,6 +64,11 @@ RETRY_DELAY_SEC_ENV = int(os.getenv("RETRY_DELAY_SEC", "15"))
 RANDOM_JITTER_MAX_SEC = int(os.getenv("RANDOM_JITTER_MAX_SEC", "0"))
 SEND_NOTIFICATIONS = os.getenv("SEND_NOTIFICATIONS", "true").lower() == "true"
 AUTO_APPLY_ENABLED_ENV = os.getenv("AUTO_APPLY_ENABLED", "false").lower() == "true"
+SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
+SMTP_PORT = int(os.getenv("SMTP_PORT", "587") or "587")
+SMTP_USER = os.getenv("SMTP_USER", "").strip() or EMAIL
+SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "").strip()
+NOTIFY_EMAIL_TO = os.getenv("NOTIFY_EMAIL_TO", "").strip() or SMTP_USER or EMAIL
 
 NAUKRI_LOGIN_URL = "https://www.naukri.com/nlogin/login"
 NAUKRI_PROFILE_URL = "https://www.naukri.com/mnjuser/profile"
@@ -119,6 +126,74 @@ def send_windows_notification(title: str, message: str, is_error: bool = False):
         )
     except Exception:
         pass
+
+
+def send_email_summary(success: bool, updater, attempts_used: int):
+    """Sends a run summary email via SMTP when SMTP_PASSWORD is configured."""
+    if not SMTP_PASSWORD or not SMTP_USER or not NOTIFY_EMAIL_TO:
+        log.info("Email notification skipped (SMTP_PASSWORD not configured).")
+        return
+
+    stats = getattr(updater, "apply_stats", None) or {}
+    applied_now = stats.get("applied_this_run", 0)
+    total_today = stats.get("total_today", 0)
+    applied_jobs = stats.get("applied_jobs", [])
+    stopped_reason = stats.get("stopped_reason") or "completed"
+
+    status_label = "SUCCESS" if success else (
+        "PARTIAL" if (updater.resume_completed or updater.headline_completed or applied_now > 0) else "FAILED"
+    )
+    env_label = "GitHub Actions" if os.getenv("GITHUB_ACTIONS") == "true" else "Local"
+    subject = f"[Naukri Bot | {env_label}] {status_label} - {applied_now} applied ({total_today} today)"
+
+    lines = [
+        f"Run Status     : {status_label}",
+        f"Environment    : {env_label}",
+        f"Timestamp      : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"Attempts Used  : {attempts_used}",
+        "",
+        "--- Profile Refresh ---",
+        f"Resume Upload  : {'OK' if updater.resume_completed else ('SKIP' if updater.skip_resume else 'FAILED')}",
+        f"Headline       : {'OK' if updater.headline_completed else ('SKIP' if updater.skip_headline else 'FAILED')}",
+        f"Summary        : {'OK' if getattr(updater, 'summary_completed', False) else 'SKIP/FAILED'}",
+        f"Key Skills     : {'OK' if getattr(updater, 'skills_completed', False) else 'SKIP/FAILED'}",
+        "",
+        "--- Job Applications ---",
+        f"Applied This Run : {applied_now}",
+        f"Total Today      : {total_today}",
+        f"Stop Reason      : {stopped_reason}",
+    ]
+    if stats:
+        lines.append(
+            f"Skipped          : title={stats.get('skipped_irrelevant_title', 0)}, "
+            f"exp={stats.get('skipped_experience', 0)}, "
+            f"company={stats.get('skipped_company', 0)}, "
+            f"external={stats.get('skipped_external', 0)}, "
+            f"questionnaire={stats.get('skipped_questionnaire', 0)}, "
+            f"duplicate={stats.get('skipped_already_applied', 0)}"
+        )
+    if applied_jobs:
+        lines.append("")
+        lines.append("Jobs Applied:")
+        for item in applied_jobs:
+            lines.append(f"  - {item}")
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = SMTP_USER
+    msg["To"] = NOTIFY_EMAIL_TO
+    msg.set_content("\n".join(lines))
+
+    try:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20) as server:
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+            server.login(SMTP_USER, SMTP_PASSWORD)
+            server.send_message(msg)
+        log.info(f"Summary email sent to {NOTIFY_EMAIL_TO}.")
+    except Exception as exc:
+        log.warning(f"Failed to send summary email: {exc}")
 
 
 def clean_old_artifacts(days: int = 14):
@@ -1058,6 +1133,7 @@ def _run_production_locked(args) -> bool:
             title="Naukri Profile Updater",
             message=toast_msg,
         )
+        send_email_summary(True, updater, attempts_used)
         return True
     else:
         if not args.dry_run:
@@ -1071,6 +1147,8 @@ def _run_production_locked(args) -> bool:
             message=f"Profile update did not complete after {attempts_used} attempt(s). Check logs/ for details.",
             is_error=True,
         )
+        if not args.dry_run:
+            send_email_summary(False, updater, attempts_used)
         return False
 
 

@@ -262,6 +262,8 @@ class NaukriJobApplier:
 
         stats = {
             "applied_this_run": 0,
+            "total_today": already_today,
+            "applied_jobs": [],
             "skipped_company": 0,
             "skipped_irrelevant_title": 0,
             "skipped_experience": 0,
@@ -471,6 +473,11 @@ class NaukriJobApplier:
                         return orig
 
         # 2. Relocation / location / WFO / Hybrid / Shift / Employment status
+        if any(k in q for k in ["select the city", "preferred location"]):
+            for city in ["gurugram", "gurgaon", "delhi", "noida", "bengaluru", "bangalore", "remote"]:
+                for orig, low in opts_lower:
+                    if city in low:
+                        return orig
         if any(k in q for k in ["residing", "relocat", "location", "work from office", "wfo", "hybrid", "onsite", "shift", "travel", "commute", "working currently", "currently working", "currently employed"]):
             for orig, low in opts_lower:
                 if low == "yes" or low.startswith("yes"):
@@ -542,7 +549,7 @@ class NaukriJobApplier:
             return "Yes"
         if "analyzing requirements" in q and "supporting delivery" in q:
             return "3 years analyzing requirements, authoring BRDs/PRDs, and delivering AI/ML and web solutions"
-        if "current location" in q or "present location" in q:
+        if "current location" in q or "present location" in q or "preferred location" in q:
             return "Gurugram"
         if any(k in q for k in ["total experience", "overall experience"]):
             return self.user_exp_years
@@ -793,6 +800,8 @@ class NaukriJobApplier:
             if is_confirmed:
                 self.store.record_apply(job_key, title, company, url)
                 stats["applied_this_run"] += 1
+                stats["total_today"] = self.store.count_today()
+                stats["applied_jobs"].append(f"{title} @ {company}")
                 self.log.info(
                     f"Applied ({self.store.count_today()}/{self.daily_limit}) -> {title} @ {company}"
                 )
