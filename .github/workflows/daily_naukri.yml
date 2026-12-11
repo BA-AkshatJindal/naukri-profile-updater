@@ -1,0 +1,93 @@
+name: Daily Naukri Profile & Auto-Apply
+
+on:
+  schedule:
+    # 03:30 UTC = 09:00 AM IST daily
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  update-and-apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout private repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies & Chromium
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          playwright install chromium
+
+      - name: Restore session & applied-jobs state
+        uses: actions/cache@v4
+        with:
+          path: |
+            .browser-profile
+            .state.json
+            .applied_jobs.json
+          key: naukri-state-${{ github.run_id }}
+          restore-keys: |
+            naukri-state-
+
+      - name: Build runtime .env from secrets
+        env:
+          NAUKRI_EMAIL: ${{ secrets.NAUKRI_EMAIL }}
+          NAUKRI_PASSWORD: ${{ secrets.NAUKRI_PASSWORD }}
+        run: |
+          cat << 'EOF' > .env
+          NAUKRI_EMAIL=${NAUKRI_EMAIL}
+          NAUKRI_PASSWORD=${NAUKRI_PASSWORD}
+          RESUME_PATH=./Akshat_Jindal_Business_and_Product_Analyst_Resume.pdf
+          HEADLINE_VARIANT_A=Business Analyst & AI Solutions Lead | 3 Yrs | LLMs, Agentic AI, Python, SQL, PRDs | Serving Notice
+          HEADLINE_VARIANT_B=Business Analyst & AI Solutions Lead | 3 Yrs | LLMs, Agentic AI, Python, SQL, PRDs | Serving Notice.
+          PROFILE_SUMMARY="Hybrid Technical Product Analyst and Forward Deployed AI Engineer with 3 years of experience taking software products from initial discovery to live production deployment. Hands-on in both product scoping (PRDs, user stories in Jira, BPMN workflows) and technical execution—architecting backend Python services, React interfaces, relational SQL schemas, and deploying LLM/agentic workflows to Azure. Leveraged multi-agent systems and RAG pipelines across US Healthcare RCM and enterprise SaaS, cutting manual triage overhead by ~30%. Currently serving notice period and ready for immediate onboarding."
+          KEY_SKILLS="SQL, Python, JIRA, Generative AI, Large Language Models (LLM), Agentic AI, RAG, Prompt Engineering, User Stories, PRD, REST APIs, React.js, Microsoft Azure, BPMN, UAT, Business Analysis, Product Management"
+          HEADLESS=true
+          ACTION_DELAY_MS=1500
+          MAX_RETRIES=2
+          RETRY_DELAY_SEC=15
+          RANDOM_JITTER_MAX_SEC=0
+          SEND_NOTIFICATIONS=false
+          AUTO_APPLY_ENABLED=true
+          AUTO_APPLY_DAILY_LIMIT=50
+          AUTO_APPLY_USE_RECOMMENDED=true
+          AUTO_APPLY_EXPERIENCE=3
+          AUTO_APPLY_MAX_REQ_EXP=5
+          AUTO_APPLY_SEARCH_PAGES=5
+          AUTO_APPLY_KEYWORDS="Product Analyst,Associate Product Manager,Product Owner,Technical Business Analyst,Business Analyst,Forward Deployed Engineer,Generative AI Engineer"
+          AUTO_APPLY_LOCATIONS="Gurgaon,Noida,Delhi NCR,Bengaluru,Pune,Mumbai,Hyderabad"
+          AUTO_APPLY_TITLE_INCLUDE="product analyst,associate product,product manager,product owner,product operations,product management,product engineer,apm,business analyst,business analytics,technical analyst,data analyst,power bi,functional analyst,forward deployed,solutions engineer,solutions architect,solutions specialist,ai solutions,ai engineer,ai/ml,ai ml,artificial intelligence,generative ai,agentic ai,llm,genai"
+          AUTO_APPLY_TITLE_EXCLUDE="principal,director,vice president,head of,sap ,guidewire,avaloq,murex,workday,peoplesoft,siebel,fieldglass,intern,fresher"
+          AUTO_APPLY_EXCLUDE_COMPANIES="tcs,tata consultancy,tata technologies,infosys,wipro,hcl,tech mahindra,cognizant,capgemini,accenture,deloitte,ernst & young,pwc,kpmg,genpact,mphasis,ltimindtree,l&t infotech,ltm,mindtree,persistent systems,hexaware,birlasoft,zensar,cyient,sonata software,coforge,dxc technology,atos,ntt data,ust global,staffing,consultancy,consulting,consultant,recruitment,manpower,placements,talent acquisition,hr services,allied services,hiring for client,crescendo,hrm,rarr technologies,bounteous,publicis sapient,nagarro,epam,virtusa,globallogic,infotech,randstad,adecco,teamlease,quess"
+          AUTO_APPLY_MIN_DELAY_SEC=4
+          AUTO_APPLY_MAX_DELAY_SEC=9
+          AUTO_APPLY_ANSWER_CHATBOT=true
+          USER_EXPERIENCE_YEARS=3
+          USER_CURRENT_CTC_LPA=9
+          USER_EXPECTED_CTC_LPA=9
+          USER_NOTICE_PERIOD_DAYS=15
+          EOF
+
+      - name: Run Naukri updater & auto-apply
+        run: python update_profile.py --headless --retries 1
+
+      - name: Upload logs and failure screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: naukri-run-logs-${{ github.run_number }}
+          path: |
+            logs/
+            screenshots/
+          retention-days: 7

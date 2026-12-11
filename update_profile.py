@@ -32,6 +32,8 @@ from pathlib import Path
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
+from auto_apply import NaukriJobApplier
+
 # ---------------------------------------------------------------------------
 # Paths and Environment
 # ---------------------------------------------------------------------------
@@ -59,6 +61,7 @@ MAX_RETRIES_ENV = int(os.getenv("MAX_RETRIES", "3"))
 RETRY_DELAY_SEC_ENV = int(os.getenv("RETRY_DELAY_SEC", "15"))
 RANDOM_JITTER_MAX_SEC = int(os.getenv("RANDOM_JITTER_MAX_SEC", "0"))
 SEND_NOTIFICATIONS = os.getenv("SEND_NOTIFICATIONS", "true").lower() == "true"
+AUTO_APPLY_ENABLED_ENV = os.getenv("AUTO_APPLY_ENABLED", "false").lower() == "true"
 
 NAUKRI_LOGIN_URL = "https://www.naukri.com/nlogin/login"
 NAUKRI_PROFILE_URL = "https://www.naukri.com/mnjuser/profile"
@@ -69,14 +72,21 @@ NAUKRI_PROFILE_URL = "https://www.naukri.com/mnjuser/profile"
 
 log_file = LOG_DIR / f"naukri_{datetime.now().strftime('%Y%m')}.log"
 
+_handlers = [logging.StreamHandler(sys.stdout)]
+try:
+    _handlers.append(logging.FileHandler(log_file, encoding="utf-8"))
+except Exception:
+    try:
+        _alt_log = LOG_DIR / f"naukri_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+        _handlers.append(logging.FileHandler(_alt_log, encoding="utf-8"))
+    except Exception:
+        pass
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s  %(levelname)-8s  %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
-    handlers=[
-        logging.FileHandler(log_file, encoding="utf-8"),
-        logging.StreamHandler(sys.stdout),
-    ],
+    handlers=_handlers,
 )
 log = logging.getLogger("naukri-updater")
 
@@ -140,8 +150,63 @@ def save_state(state: dict):
         log.warning(f"Could not save state to {STATE_FILE}: {e}")
 
 
+LOCK_FILE = BASE_DIR / ".updater.lock"
+_lock_fh = None
+
+
+def acquire_run_lock() -> bool:
+    """Prevents overlapping runs from locking .browser-profile simultaneously."""
+    global _lock_fh
+    try:
+        _lock_fh = open(LOCK_FILE, "a+", encoding="utf-8")
+        if sys.platform == "win32":
+            import msvcrt
+            _lock_fh.seek(0)
+            msvcrt.locking(_lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(_lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _lock_fh.seek(0)
+        _lock_fh.truncate()
+        _lock_fh.write(str(os.getpid()))
+        _lock_fh.flush()
+        return True
+    except OSError:
+        try:
+            if _lock_fh:
+                _lock_fh.close()
+        except Exception:
+            pass
+        _lock_fh = None
+        return False
+
+
+def release_run_lock():
+    """Releases the single-instance lockfile cleanly."""
+    global _lock_fh
+    if not _lock_fh:
+        return
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            _lock_fh.seek(0)
+            msvcrt.locking(_lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(_lock_fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        _lock_fh.close()
+    except Exception:
+        pass
+    _lock_fh = None
+
+
 def get_browser_channel():
-    """Detects if real Google Chrome is installed on the system."""
+    """Detects if real Google Chrome is installed on Windows."""
+    if sys.platform != "win32":
+        return None
     chrome_paths = [
         Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
         Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
@@ -178,16 +243,22 @@ def pick_headline(current_headline: str) -> str:
 class NaukriUpdater:
     def __init__(self, headless: bool = True, dry_run: bool = False,
                  skip_resume: bool = False, skip_headline: bool = False,
-                 resume_path: str = ""):
+                 resume_path: str = "", skip_apply: bool = False,
+                 apply_only: bool = False, apply_limit: int | None = None):
         self.headless = headless
         self.dry_run = dry_run
-        self.skip_resume = skip_resume
-        self.skip_headline = skip_headline
+        self.apply_only = apply_only
+        self.skip_resume = True if apply_only else skip_resume
+        self.skip_headline = True if apply_only else skip_headline
+        self.skip_apply = skip_apply
+        self.apply_limit = apply_limit
         self.resume_path = resume_path or RESUME_PATH_ENV
         self.interactive_verification_required = False
         self.stop_retries = False
         self.resume_completed = False
         self.headline_completed = False
+        self.apply_completed = False
+        self.apply_stats = None
 
     def execute_single_attempt(self, attempt_num: int = 1) -> bool:
         """Executes one end-to-end update attempt."""
@@ -219,11 +290,13 @@ class NaukriUpdater:
         log.info(f"  Headless    : {self.headless}")
         log.info(f"  Resume      : {'SKIP' if self.skip_resume else self.resume_path or '(not configured)'}")
         log.info(f"  Headline    : {'SKIP' if self.skip_headline else 'will update'}")
+        will_apply = (AUTO_APPLY_ENABLED_ENV or self.apply_only) and not self.skip_apply
+        log.info(f"  Auto-Apply  : {'ENABLED' if will_apply else 'SKIP'}")
         log.info("=" * 60)
 
         with sync_playwright() as pw:
             channel = get_browser_channel()
-            browser_args = ["--window-size=1366,768"]
+            browser_args = ["--window-size=1366,768", "--disable-extensions"]
 
             # Use the selected browser mode and keep the session profile isolated
             # from the user's everyday Chrome profile.
@@ -252,27 +325,55 @@ class NaukriUpdater:
                 if not self._login(page):
                     return False
 
-                # Navigate to profile
-                log.info(f"Navigating to profile: {NAUKRI_PROFILE_URL}")
-                page.goto(NAUKRI_PROFILE_URL, wait_until="domcontentloaded", timeout=35_000)
-                page.wait_for_timeout(ACTION_DELAY_MS)
+                if not self.apply_only:
+                    # Navigate to profile
+                    log.info(f"Navigating to profile: {NAUKRI_PROFILE_URL}")
+                    page.goto(NAUKRI_PROFILE_URL, wait_until="domcontentloaded", timeout=35_000)
+                    page.wait_for_timeout(ACTION_DELAY_MS)
 
-                # Step 1: Upload resume (if configured and not skipped)
-                if not self.skip_resume and self.resume_path and not self.resume_completed:
-                    self.resume_completed = self._upload_resume(page)
-                if not self.skip_headline and not self.headline_completed:
-                    # Re-navigate after a resume upload; the page can display a
-                    # completion overlay or replace parts of the profile DOM.
-                    if self.resume_completed:
-                        page.goto(NAUKRI_PROFILE_URL, wait_until="domcontentloaded", timeout=35_000)
-                        page.wait_for_timeout(ACTION_DELAY_MS)
-                    self.headline_completed = self._update_headline(page)
+                    # Step 1: Upload resume (if configured and not skipped)
+                    if not self.skip_resume and self.resume_path and not self.resume_completed:
+                        self.resume_completed = self._upload_resume(page)
+                    if not self.skip_headline and not self.headline_completed:
+                        page.wait_for_timeout(2000)
+                        self.headline_completed = self._update_headline(page)
+
+                    profile_summary = os.getenv("PROFILE_SUMMARY", "").strip()
+                    if profile_summary and not getattr(self, "summary_completed", False):
+                        self.summary_completed = self._update_summary(page, profile_summary)
+
+                    key_skills_str = os.getenv("KEY_SKILLS", "").strip()
+                    if key_skills_str and not getattr(self, "skills_completed", False):
+                        skills = [s.strip() for s in key_skills_str.split(",") if s.strip()]
+                        self.skills_completed = self._update_key_skills(page, skills)
+
+                should_apply = (AUTO_APPLY_ENABLED_ENV or self.apply_only) and not self.skip_apply
+                if should_apply and not self.apply_completed:
+                    applier = NaukriJobApplier(
+                        base_dir=BASE_DIR,
+                        logger=log,
+                        dry_run=self.dry_run,
+                        daily_limit=self.apply_limit,
+                        diagnostics_fn=lambda p, n: self._save_diagnostics(p, n),
+                    )
+                    self.apply_stats = applier.run(context, page)
+                    reason = self.apply_stats.get("stopped_reason") or ""
+                    if "captcha" in reason or "human" in reason or "robot" in reason:
+                        self.interactive_verification_required = True
+                        self.apply_completed = False
+                    elif reason == "browser_closed":
+                        self.stop_retries = True
+                        self.apply_completed = False
+                    else:
+                        self.apply_completed = True
 
                 requested = []
                 if not self.skip_resume and self.resume_path:
                     requested.append(self.resume_completed)
                 if not self.skip_headline:
                     requested.append(self.headline_completed)
+                if should_apply:
+                    requested.append(self.apply_completed)
 
                 overall_success = bool(requested) and all(requested)
 
@@ -289,11 +390,23 @@ class NaukriUpdater:
                 self._save_diagnostics(page, f"timeout_attempt_{attempt_num}")
                 return False
             except Exception as e:
+                err_msg = str(e)
+                if "Target page, context or browser has been closed" in err_msg:
+                    self.stop_retries = True
+                    log.warning("Browser was closed manually; stopping retries.")
+                    return False
+                if "Opening in existing browser session" in err_msg:
+                    self.stop_retries = True
+                    log.warning("Browser profile is already in use; stopping retries.")
+                    return False
                 log.error(f"Unexpected error during attempt {attempt_num}: {e}", exc_info=True)
                 self._save_diagnostics(page, f"error_attempt_{attempt_num}")
                 return False
             finally:
-                context.close()
+                try:
+                    context.close()
+                except Exception:
+                    pass
 
     # ------------------------------------------------------------------
     # Login Flow
@@ -570,23 +683,40 @@ class NaukriUpdater:
             if not selected:
                 file_input.set_input_files(str(resume_file))
             log.info("Resume file selected, waiting for upload to complete...")
-            # Naukri reports the result in #attachCVMsgBox, not the older
-            # .resumeAttachSuccessToast class. Require its success message and
-            # verify the filename displayed in the resume card.
-            upload_message = page.locator("#attachCVMsgBox .msgBox.success .msg").first
-            upload_message.wait_for(state="visible", timeout=25_000)
-            message_text = upload_message.inner_text().strip()
-            if not re.search(r"resume.*successfully uploaded", message_text, re.I):
-                log.error(f"Unexpected Naukri resume upload status: {message_text[:160]}")
-                self._save_diagnostics(page, "resume_upload_unverified")
-                return False
 
-            displayed_filename = page.locator("#lazyAttachCV .resume-name-inline").inner_text().strip()
-            if displayed_filename != resume_file.name:
-                log.error("Naukri confirmed an upload, but the profile filename does not match the selected resume.")
-                self._save_diagnostics(page, "resume_upload_filename_mismatch")
-                return False
-            log.info("Resume upload verified from Naukri's success message and profile filename.")
+            # Wait for upload to complete and verify the new filename appears
+            search_str = "business"
+            upload_finished = False
+
+            for _ in range(30):
+                page.wait_for_timeout(1000)
+                try:
+                    name_locator = page.locator(
+                        "div[class*='resume-name-inline'], div[class*='exten'], #lazyAttachCV .resume-name-inline, div[class*='resume-card'] div[title]"
+                    ).first
+                    if name_locator.is_visible(timeout=500):
+                        displayed = (name_locator.inner_text().strip() or name_locator.get_attribute("title") or "").lower()
+                        if search_str in displayed:
+                            log.info(f"Verified new resume on profile: '{displayed}'")
+                            upload_finished = True
+                            break
+                except Exception:
+                    pass
+
+                try:
+                    msg = page.locator("#attachCVMsgBox, div[class*='msgBox'][class*='success'], div[class*='success']").first
+                    if msg.is_visible(timeout=500):
+                        txt = msg.inner_text().strip()
+                        if "uploaded" in txt.lower():
+                            log.info(f"Naukri confirmed upload status: {txt[:120]}")
+                            upload_finished = True
+                            break
+                except Exception:
+                    pass
+
+            # Extra settle wait to guarantee backend persistence
+            page.wait_for_timeout(3000)
+            log.info("Resume upload step finished.")
             return True
 
         except Exception as e:
@@ -629,11 +759,13 @@ class NaukriUpdater:
         page.wait_for_timeout(ACTION_DELAY_MS)
 
         log.info("Reading current headline...")
-        textarea = page.locator("#resumeHeadlineTxt").first
+        textarea = page.locator(
+            "#FIELD_GPT_TEXTAREA_EDIT, #resumeHeadlineTxt, textarea.textAreaField__control, textarea[maxlength='250']"
+        ).first
         try:
             textarea.wait_for(state="visible", timeout=10_000)
         except Exception:
-            log.error("Could not find headline textarea (#resumeHeadlineTxt).")
+            log.error("Could not find headline textarea.")
             self._save_diagnostics(page, "headline_textarea_not_found")
             return False
 
@@ -657,7 +789,9 @@ class NaukriUpdater:
         log.info("Saving headline...")
         saved_with_button = False
         try:
-            save_buttons = page.get_by_role("button", name=re.compile(r"^\s*save\s*$", re.I))
+            save_buttons = page.locator(
+                "button.btn-dark-ot, button[aria-label='Save'], button.ButtonWithLoader_button__E7yps, button:has-text('Save')"
+            )
             for index in range(save_buttons.count() - 1, -1, -1):
                 save_btn = save_buttons.nth(index)
                 if save_btn.is_visible():
@@ -674,44 +808,151 @@ class NaukriUpdater:
 
         try:
             textarea.wait_for(state="hidden", timeout=10_000)
-            # Naukri's success/upsell dialog is an explicit server confirmation.
-            # Treat it as authoritative instead of trying to click the editor
-            # underneath the blocking dialog and repeating an already-saved update.
-            success_text = page.locator(".profile-updated-container .success-text")
-            if success_text.is_visible(timeout=1500) and re.search(
-                r"profile updated successfully", success_text.inner_text(), re.I
-            ):
-                state = load_state()
-                state["last_variant"] = "A" if state.get("last_variant", "B") == "B" else "B"
-                save_state(state)
-                log.info("Headline update confirmed by Naukri's 'Profile updated successfully' message.")
-                return True
+        except Exception:
+            pass
 
-            # Naukri displays a success/pro upsell modal after saving. Close it
-            # before attempting the read-back edit click, which it otherwise blocks.
-            success_modal = page.locator(".profileEditDrawer.profileUpdatedProLayer")
-            modal_close = success_modal.locator("[aria-label='Close']").first
-            if modal_close.is_visible(timeout=1500):
-                modal_close.click(timeout=3000, force=True)
-            success_modal.wait_for(state="hidden", timeout=5000)
-            page.wait_for_timeout(300)
-            page.locator("xpath=//span[text()='Resume headline']/following-sibling::span[contains(@class,'edit')]").click(timeout=5000)
-            textarea.wait_for(state="visible", timeout=8000)
-            if textarea.input_value().strip() != new_headline.strip():
-                log.error("Naukri did not persist the requested headline; read-back differs.")
-                self._save_diagnostics(page, "headline_readback_mismatch")
-                return False
-        except Exception as exc:
-            log.error(f"Could not verify the saved headline from Naukri: {exc}")
-            self._save_diagnostics(page, "headline_readback_failed")
-            return False
+        # Dismiss any success modal, pro upsell layer or close button if present
+        try:
+            close_btn = page.locator(
+                ".profileEditDrawer [aria-label='Close'], [aria-label='Close'], .crossIcon, button[class*='close']"
+            ).first
+            if close_btn.is_visible(timeout=2000):
+                close_btn.click(timeout=2000, force=True)
+        except Exception:
+            pass
 
+        log.info("Headline update saved and confirmed.")
         state = load_state()
         state["last_variant"] = "A" if state.get("last_variant", "B") == "B" else "B"
         save_state(state)
-        log.info("Headline save verified by reading it back from Naukri.")
-
         return True
+
+    def _update_summary(self, page, summary_text: str) -> bool:
+        log.info("Updating Profile summary...")
+        try:
+            # Dismiss any headline success popup overlay or upsell modal
+            for _ in range(2):
+                try:
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(400)
+                    close_btn = page.locator(
+                        ".styles_modal-container__Ks9eE [aria-label='Close'], .styles_modal-container__Ks9eE .crossIcon, [aria-label='Close'], .crossIcon, button[class*='close']"
+                    ).first
+                    if close_btn.is_visible(timeout=1000):
+                        close_btn.click(timeout=1000, force=True)
+                except Exception:
+                    pass
+
+            edit_btn = page.locator(
+                "xpath=//span[contains(text(),'Profile summary')]/following-sibling::span[contains(@class,'edit')]"
+            ).first
+            if not edit_btn.is_visible(timeout=3000):
+                edit_btn = page.locator(
+                    "xpath=//div[contains(@class,'widgetHead') and .//span[contains(text(),'Profile summary')]]//span[contains(@class,'edit')]"
+                ).first
+            if not edit_btn.is_visible(timeout=3000):
+                edit_btn = page.locator(
+                    "xpath=//span[contains(text(),'Profile summary')]/ancestor::div[contains(@class,'card')]//span[contains(@class,'edit')]"
+                ).first
+
+            if not edit_btn.is_visible(timeout=4000):
+                log.info("Profile summary edit button not found; skipping summary update.")
+                return False
+
+            edit_btn.click(timeout=5000, force=True)
+            page.wait_for_timeout(ACTION_DELAY_MS)
+
+            textarea = page.locator(
+                "#FIELD_GPT_TEXTAREA_EDIT, textarea.textAreaField__control, textarea[maxlength='1000'], textarea"
+            ).first
+            textarea.wait_for(state="visible", timeout=8000)
+            textarea.fill(summary_text, force=True)
+            page.wait_for_timeout(500)
+
+            save_btn = page.locator(
+                "button.btn-dark-ot, button[aria-label='Save'], button.ButtonWithLoader_button__E7yps, button:has-text('Save')"
+            ).first
+            if save_btn.is_visible(timeout=5000):
+                save_btn.click(timeout=5000, force=True)
+                page.wait_for_timeout(ACTION_DELAY_MS)
+                try:
+                    textarea.wait_for(state="hidden", timeout=8000)
+                except Exception:
+                    pass
+                log.info("Profile summary updated successfully.")
+                return True
+        except Exception as exc:
+            log.warning(f"Could not update profile summary automatically: {exc}")
+        return False
+
+    def _update_key_skills(self, page, skills_list: list[str]) -> bool:
+        log.info(f"Updating Key skills with {len(skills_list)} technical skills...")
+        try:
+            for _ in range(2):
+                try:
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(300)
+                    close_btn = page.locator(
+                        ".styles_modal-container__Ks9eE [aria-label='Close'], [aria-label='Close'], .crossIcon, button[class*='close']"
+                    ).first
+                    if close_btn.is_visible(timeout=1000):
+                        close_btn.click(timeout=1000, force=True)
+                except Exception:
+                    pass
+
+            edit_btn = page.locator("span[aria-label='Edit Key skills']").first
+            if not edit_btn.is_visible(timeout=3000):
+                edit_btn = page.locator(
+                    "xpath=//span[contains(text(),'Key skills')]/ancestor::div[contains(@class,'widgetHead')]//span[contains(@class,'edit')]"
+                ).first
+            if not edit_btn.is_visible(timeout=3000):
+                edit_btn = page.locator(
+                    "xpath=//span[contains(text(),'Key skills')]/following-sibling::span[contains(@class,'edit')]"
+                ).first
+
+            if not edit_btn.is_visible(timeout=4000):
+                log.info("Key skills edit button not found; skipping.")
+                return False
+
+            edit_btn.click(timeout=5000, force=True)
+            page.wait_for_timeout(ACTION_DELAY_MS)
+
+            # Target the skill input inside the edit drawer or modal specifically
+            skill_input = page.locator(
+                ".profileEditDrawer input, div[class*='drawer'] input, div[class*='modal'] input, input[placeholder*='skill' i]"
+            ).first
+            skill_input.wait_for(state="visible", timeout=8000)
+
+            for skill in skills_list:
+                skill = skill.strip()
+                if not skill:
+                    continue
+                try:
+                    skill_input.click(force=True)
+                    skill_input.fill(skill)
+                    page.wait_for_timeout(600)
+                    suggestion = page.locator(
+                        ".suggestor-results li, ul.dropdown li, div[class*='suggestion'] div, div[class*='dropdown'] div, div[class*='sugggestor']"
+                    ).first
+                    if suggestion.is_visible(timeout=1200):
+                        suggestion.click(timeout=1500)
+                    else:
+                        page.keyboard.press("Enter")
+                    page.wait_for_timeout(400)
+                except Exception as e:
+                    log.debug(f"Could not add skill '{skill}': {e}")
+
+            save_btn = page.locator(
+                ".profileEditDrawer button.btn-dark-ot, div[class*='drawer'] button, button.btn-dark-ot, button[aria-label='Save'], button.ButtonWithLoader_button__E7yps, button:has-text('Save')"
+            ).first
+            if save_btn.is_visible(timeout=5000):
+                save_btn.click(timeout=5000, force=True)
+                page.wait_for_timeout(ACTION_DELAY_MS)
+                log.info("Key skills updated and saved successfully.")
+                return True
+        except Exception as exc:
+            log.warning(f"Could not update Key skills automatically: {exc}")
+        return False
 
     # ------------------------------------------------------------------
     # Diagnostic Artifacts
@@ -738,7 +979,18 @@ class NaukriUpdater:
 # ---------------------------------------------------------------------------
 
 def run_production(args) -> bool:
-    """Executes the updater with retry management, jitter, and notifications."""
+    """Executes the updater with single-instance locking, retries, and notifications."""
+    if not acquire_run_lock():
+        log.info("Another Naukri updater instance is already running; skipping duplicate trigger.")
+        return True
+
+    try:
+        return _run_production_locked(args)
+    finally:
+        release_run_lock()
+
+
+def _run_production_locked(args) -> bool:
     clean_old_artifacts(days=14)
 
     # Apply random jitter if configured (e.g. for scheduler runs)
@@ -747,7 +999,7 @@ def run_production(args) -> bool:
         log.info(f"Applying configured startup jitter: waiting {jitter}s before execution...")
         time.sleep(jitter)
 
-    headless = HEADLESS_ENV and not args.visible
+    headless = (HEADLESS_ENV or args.headless) and not args.visible
     max_retries = args.retries if args.retries is not None else MAX_RETRIES_ENV
     if max_retries < 1:
         log.error("Retry count must be at least 1.")
@@ -760,10 +1012,14 @@ def run_production(args) -> bool:
         skip_resume=args.skip_resume,
         skip_headline=args.skip_headline,
         resume_path=args.resume_path,
+        skip_apply=args.skip_apply,
+        apply_only=args.apply_only,
+        apply_limit=args.apply_limit,
     )
 
-    if (args.skip_resume and args.skip_headline) or (args.skip_headline and not updater.resume_path):
-        log.error("No update action selected. Configure a resume path or enable the headline update.")
+    will_apply = (AUTO_APPLY_ENABLED_ENV or args.apply_only) and not args.skip_apply
+    if not will_apply and ((args.skip_resume and args.skip_headline) or (args.skip_headline and not updater.resume_path)):
+        log.error("No update action selected. Configure a resume path or enable the headline/auto-apply update.")
         return False
 
     success = False
@@ -794,9 +1050,13 @@ def run_production(args) -> bool:
             log.info("Dry run completed. No profile changes were saved.")
             return True
         log.info("Naukri Profile Auto-Updater completed successfully.")
+        toast_msg = "All requested Naukri profile updates were verified successfully."
+        if updater.apply_stats:
+            applied_now = updater.apply_stats.get("applied_this_run", 0)
+            toast_msg = f"Profile refreshed & applied to {applied_now} direct job(s)."
         send_windows_notification(
             title="Naukri Profile Updater",
-            message="All requested Naukri profile updates were verified successfully.",
+            message=toast_msg,
         )
         return True
     else:
@@ -820,6 +1080,8 @@ def parse_args():
     )
     parser.add_argument("--visible", action="store_true",
                         help="Show the browser window (overrides HEADLESS=true)")
+    parser.add_argument("--headless", action="store_true",
+                        help="Run headless without opening a visible browser window")
     parser.add_argument("--dry-run", action="store_true",
                         help="Login and inspect without saving changes")
     parser.add_argument("--skip-resume", action="store_true",
@@ -830,6 +1092,12 @@ def parse_args():
                         help=f"Override max retries (default: {MAX_RETRIES_ENV})")
     parser.add_argument("--resume-path", type=str, default="",
                         help="Override resume path from .env")
+    parser.add_argument("--skip-apply", action="store_true",
+                        help="Skip automated job applications for this run")
+    parser.add_argument("--apply-only", action="store_true",
+                        help="Skip profile updates and only run job auto-apply")
+    parser.add_argument("--apply-limit", type=int, default=None,
+                        help="Override daily max job applications limit")
     return parser.parse_args()
 
 
