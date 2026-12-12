@@ -50,7 +50,7 @@ def step_env():
         'HEADLINE_VARIANT_B="Business Analyst & AI Solutions Lead | 3 Yrs | LLMs, Agentic AI, Python, SQL, PRDs | Serving Notice."',
         'PROFILE_SUMMARY="Hybrid Technical Product Analyst and Forward Deployed AI Engineer with 3 years of experience taking software products from initial discovery to live production deployment. Hands-on in both product scoping (PRDs, user stories in Jira, BPMN workflows) and technical execution—architecting backend Python services, React interfaces, relational SQL schemas, and deploying LLM/agentic workflows to Azure. Leveraged multi-agent systems and RAG pipelines across US Healthcare RCM and enterprise SaaS, cutting manual triage overhead by ~30%. Currently serving notice period and ready for immediate onboarding."',
         'KEY_SKILLS="SQL, Python, JIRA, Generative AI, Large Language Models (LLM), Agentic AI, RAG, Prompt Engineering, User Stories, PRD, REST APIs, React.js, Microsoft Azure, BPMN, UAT, Business Analysis, Product Management"',
-        "HEADLESS=true",
+        "HEADLESS=false",
         "ACTION_DELAY_MS=1500",
         "MAX_RETRIES=2",
         "RETRY_DELAY_SEC=15",
@@ -80,7 +80,7 @@ def step_env():
 
 def step_run():
     venv_py = get_venv_python()
-    cmd = [str(venv_py), "update_profile.py", "--headless", "--retries", "2", "--once-daily"]
+    cmd = [str(venv_py), "update_profile.py", "--visible", "--retries", "2", "--once-daily"]
     if os.environ.get("DRY_RUN_INPUT", "").lower() == "true":
         cmd.append("--dry-run")
     if os.environ.get("FORCE_INPUT", "").lower() == "true":
