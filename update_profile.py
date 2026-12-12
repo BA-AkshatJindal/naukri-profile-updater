@@ -175,6 +175,18 @@ LOCK_FILE = DATA_DIR / ".updater.lock"
 _lock_fh = None
 
 
+def set_system_awake(keep_awake: bool):
+    """Prevents Windows idle sleep while a live run executes."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        flags = 0x80000001 if keep_awake else 0x80000000  # ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if active)
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
+
+
 def acquire_run_lock() -> bool:
     """Prevents overlapping runs from locking .browser-profile simultaneously."""
     global _lock_fh
@@ -1009,8 +1021,10 @@ def run_production(args) -> bool:
         return True
 
     try:
+        set_system_awake(True)
         return _run_production_locked(args)
     finally:
+        set_system_awake(False)
         release_run_lock()
 
 
