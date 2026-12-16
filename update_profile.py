@@ -453,10 +453,14 @@ class NaukriUpdater:
         try:
             page.goto(NAUKRI_PROFILE_URL, wait_until="domcontentloaded", timeout=35_000)
             page.wait_for_timeout(ACTION_DELAY_MS)
-            if ("/mnjuser/" in page.url.lower()
-                    and page.locator("text=Resume headline").count() > 0):
-                log.info("Existing Naukri session is active; login skipped.")
-                return True
+            if "/mnjuser/" in page.url.lower():
+                try:
+                    page.locator("text=Resume headline").first.wait_for(state="visible", timeout=10_000)
+                except Exception:
+                    pass
+                if page.locator("text=Resume headline").count() > 0 or "/mnjuser/homepage" in page.url.lower():
+                    log.info("Existing Naukri session is active; login skipped.")
+                    return True
         except PlaywrightTimeoutError:
             log.warning("Could not reuse the saved session; attempting a fresh login.")
 
@@ -470,6 +474,10 @@ class NaukriUpdater:
 
         page.goto(NAUKRI_LOGIN_URL, wait_until="domcontentloaded", timeout=45_000, referer="https://www.naukri.com/")
         page.wait_for_timeout(2000)
+
+        if "/mnjuser/" in page.url.lower() or "home | mynaukri" in (page.title() or "").lower():
+            log.info("Already logged in (redirected to Mynaukri); login skipped.")
+            return True
 
         # Check for Access Denied CDN block
         if "Access Denied" in page.title() or "access denied" in page.content().lower():
