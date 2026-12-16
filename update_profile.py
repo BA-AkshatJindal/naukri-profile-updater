@@ -359,24 +359,30 @@ class NaukriUpdater:
                     return False
 
                 if not self.apply_only:
-                    # Navigate to profile
+                    # Navigate to profile and wait for React widgets to hydrate
                     log.info(f"Navigating to profile: {NAUKRI_PROFILE_URL}")
                     page.goto(NAUKRI_PROFILE_URL, wait_until="domcontentloaded", timeout=35_000)
-                    page.wait_for_timeout(ACTION_DELAY_MS)
+                    hydrated = self._wait_for_profile_widgets(page)
+                    if not hydrated:
+                        log.warning("Profile widgets still loading; reloading profile page once...")
+                        page.reload(wait_until="domcontentloaded", timeout=35_000)
+                        hydrated = self._wait_for_profile_widgets(page)
+                    if not hydrated:
+                        log.error("Naukri profile page stayed on loading skeleton (backend 504/outage).")
 
                     # Step 1: Upload resume (if configured and not skipped)
-                    if not self.skip_resume and self.resume_path and not self.resume_completed:
+                    if hydrated and not self.skip_resume and self.resume_path and not self.resume_completed:
                         self.resume_completed = self._upload_resume(page)
-                    if not self.skip_headline and not self.headline_completed:
-                        page.wait_for_timeout(2000)
+                    if hydrated and not self.skip_headline and not self.headline_completed:
+                        page.wait_for_timeout(1500)
                         self.headline_completed = self._update_headline(page)
 
                     profile_summary = os.getenv("PROFILE_SUMMARY", "").strip()
-                    if profile_summary and not getattr(self, "summary_completed", False):
+                    if hydrated and profile_summary and not getattr(self, "summary_completed", False):
                         self.summary_completed = self._update_summary(page, profile_summary)
 
                     key_skills_str = os.getenv("KEY_SKILLS", "").strip()
-                    if key_skills_str and not getattr(self, "skills_completed", False):
+                    if hydrated and key_skills_str and not getattr(self, "skills_completed", False):
                         skills = [s.strip() for s in key_skills_str.split(",") if s.strip()]
                         self.skills_completed = self._update_key_skills(page, skills)
 
@@ -673,6 +679,15 @@ class NaukriUpdater:
     # ------------------------------------------------------------------
     # Resume Upload Flow
     # ------------------------------------------------------------------
+
+    def _wait_for_profile_widgets(self, page, timeout_ms: int = 12_000) -> bool:
+        try:
+            page.locator("#attachCV, span:has-text('Resume headline')").first.wait_for(
+                state="visible", timeout=timeout_ms
+            )
+            return True
+        except Exception:
+            return False
 
     def _upload_resume(self, page) -> bool:
         if not self.resume_path:
