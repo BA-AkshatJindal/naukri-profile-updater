@@ -105,10 +105,21 @@ log = logging.getLogger("naukri-updater")
 # ---------------------------------------------------------------------------
 
 def send_windows_notification(title: str, message: str, is_error: bool = False):
-    """Sends a native Windows Toast notification if enabled and not running in CI."""
+    """Sends a native desktop notification (macOS osascript or Windows Toast)."""
     if not SEND_NOTIFICATIONS:
         return
     try:
+        if sys.platform == "darwin":
+            esc_title = title.replace("\\", "\\\\").replace('"', '\\"')
+            esc_msg = message.replace("\\", "\\\\").replace('"', '\\"')
+            subprocess.run(
+                ["osascript", "-e", f'display notification "{esc_msg}" with title "{esc_title}"'],
+                capture_output=True,
+                timeout=5,
+            )
+            return
+        if sys.platform != "win32":
+            return
         # Use PowerShell to trigger a modern Windows Notification toast
         escaped_title = title.replace('"', '`"').replace("'", "''")
         escaped_msg = message.replace('"', '`"').replace("'", "''")
@@ -128,6 +139,36 @@ def send_windows_notification(title: str, message: str, is_error: bool = False):
         )
     except Exception:
         pass
+
+
+def write_daily_digest(updater, success: bool):
+    """Writes a concise daily Markdown summary to logs/daily_digest.md."""
+    try:
+        digest_path = LOG_DIR / "daily_digest.md"
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+        stats = updater.apply_stats or {}
+        applied_jobs = stats.get("applied_jobs", [])
+        lines = [
+            f"# Naukri Daily Run Digest — {now_str}",
+            "",
+            f"- **Status:** {'SUCCESS' if success else 'FAILED / PARTIAL'}",
+            f"- **Resume updated:** {updater.resume_completed}",
+            f"- **Headline updated:** {updater.headline_completed}",
+            f"- **Summary updated:** {getattr(updater, 'summary_completed', False)}",
+            f"- **Key Skills updated:** {getattr(updater, 'skills_completed', False)}",
+            f"- **Applied this run:** {stats.get('applied_this_run', 0)} (today: {stats.get('total_today', 0)})",
+            f"- **External product roles shortlisted:** {stats.get('external_shortlisted', 0)}",
+            f"- **Skipped:** irrelevant `{stats.get('skipped_irrelevant_title', 0)}`, low JD score `{stats.get('skipped_low_score', 0)}`, exp `{stats.get('skipped_experience', 0)}`, company `{stats.get('skipped_company', 0)}`, questionnaire `{stats.get('skipped_questionnaire', 0)}`",
+            "",
+        ]
+        if applied_jobs:
+            lines.append("## Applied This Run")
+            for item in applied_jobs:
+                lines.append(f"- {item}")
+            lines.append("")
+        digest_path.write_text("\n".join(lines), encoding="utf-8")
+    except Exception as exc:
+        log.debug(f"Could not write daily digest: {exc}")
 
 
 def clean_old_artifacts(days: int = 14):
@@ -413,6 +454,11 @@ class NaukriUpdater:
                     requested.append(self.headline_completed)
                 if should_apply:
                     requested.append(self.apply_completed)
+                if not requested:
+                    if os.getenv("PROFILE_SUMMARY", "").strip():
+                        requested.append(getattr(self, "summary_completed", False))
+                    if os.getenv("KEY_SKILLS", "").strip():
+                        requested.append(getattr(self, "skills_completed", False))
 
                 overall_success = bool(requested) and all(requested)
 
@@ -887,6 +933,9 @@ class NaukriUpdater:
         return True
 
     def _update_summary(self, page, summary_text: str) -> bool:
+        if self.dry_run:
+            log.info(f"[DRY RUN] Would update Profile summary ({len(summary_text)} chars).")
+            return True
         log.info("Updating Profile summary...")
         try:
             # Dismiss any headline success popup overlay or upsell modal
@@ -945,6 +994,9 @@ class NaukriUpdater:
         return False
 
     def _update_key_skills(self, page, skills_list: list[str]) -> bool:
+        if self.dry_run:
+            log.info(f"[DRY RUN] Would replace Key skills with {len(skills_list)} skills: {', '.join(skills_list[:6])}...")
+            return True
         log.info(f"Updating Key skills with {len(skills_list)} technical skills...")
         try:
             for _ in range(2):
@@ -976,39 +1028,107 @@ class NaukriUpdater:
             edit_btn.click(timeout=5000, force=True)
             page.wait_for_timeout(ACTION_DELAY_MS)
 
-            # Target the skill input inside the edit drawer or modal specifically
-            skill_input = page.locator(
-                ".profileEditDrawer input, div[class*='drawer'] input, div[class*='modal'] input, input[placeholder*='skill' i]"
-            ).first
+            # Target the skill input inside the live Key Skills edit modal
+            modal = page.locator(
+                "[class*='sectionEditModalBody'], .profileEditDrawer, div[class*='drawer'], div[class*='modal']"
+            ).filter(has=page.locator("#FIELD_PROFILE_KEY_SKILLS, input[placeholder*='skill' i]")).last
+            skill_input = modal.locator("#FIELD_PROFILE_KEY_SKILLS, input[placeholder*='skill' i]").first
+            if skill_input.count() == 0:
+                skill_input = page.locator("#FIELD_PROFILE_KEY_SKILLS, input[placeholder*='skill' i]").first
             skill_input.wait_for(state="visible", timeout=8000)
+
+            # Remove stale non-target skill chips first so Naukri's tag limit never blocks new skills
+            target_lower = {s.strip().lower() for s in skills_list if s.strip()}
+            try:
+                removed = 0
+                for _ in range(40):
+                    chips_now = modal.locator(".chipsContainer .chip")
+                    found_stale = False
+                    for idx in range(chips_now.count()):
+                        chip = chips_now.nth(idx)
+                        label_el = chip.locator("span.tagTxt").first
+                        label = (label_el.inner_text(timeout=800) if label_el.count() > 0 else chip.inner_text(timeout=800)) or ""
+                        label_clean = label.strip().lower()
+                        if label_clean and label_clean not in target_lower:
+                            rm_btn = chip.locator("i.close, [aria-label^='Remove '], a.cross, span.cross").first
+                            if rm_btn.count() > 0:
+                                rm_btn.click(timeout=1500, force=True)
+                                page.wait_for_timeout(180)
+                                removed += 1
+                                found_stale = True
+                                break
+                    if not found_stale:
+                        break
+                if removed:
+                    log.info(f"Removed {removed} stale/unrelated Key skill tag(s).")
+            except Exception as exc:
+                log.debug(f"Could not prune old skill chips: {exc}")
+
+            # Build set of already-kept chips so we don't re-add duplicates
+            kept_lower = set()
+            try:
+                kept_chips = modal.locator(".chipsContainer .chip span.tagTxt")
+                for idx in range(kept_chips.count()):
+                    kept_lower.add((kept_chips.nth(idx).inner_text(timeout=500) or "").strip().lower())
+            except Exception:
+                pass
 
             for skill in skills_list:
                 skill = skill.strip()
-                if not skill:
+                if not skill or skill.lower() in kept_lower:
                     continue
                 try:
                     skill_input.click(force=True)
                     skill_input.fill(skill)
                     page.wait_for_timeout(600)
                     suggestion = page.locator(
-                        ".suggestor-results li, ul.dropdown li, div[class*='suggestion'] div, div[class*='dropdown'] div, div[class*='sugggestor']"
+                        ".suggestor-results li, ul.dropdown li, div[class*='suggestion'] li, div[class*='sugggestor'] li, div.Sdrop li, .sugBox li"
                     ).first
-                    if suggestion.is_visible(timeout=1200):
+                    if suggestion.count() > 0 and suggestion.is_visible(timeout=1200):
                         suggestion.click(timeout=1500)
                     else:
                         page.keyboard.press("Enter")
-                    page.wait_for_timeout(400)
+                    page.wait_for_timeout(350)
                 except Exception as e:
                     log.debug(f"Could not add skill '{skill}': {e}")
 
-            save_btn = page.locator(
-                ".profileEditDrawer button.btn-dark-ot, div[class*='drawer'] button, button.btn-dark-ot, button[aria-label='Save'], button.ButtonWithLoader_button__E7yps, button:has-text('Save')"
+            save_btn = modal.locator(
+                "button[aria-label='Save'], button.ButtonWithLoader_button__E7yps, button.btn-dark-ot:has-text('Save'), button:text-is('Save')"
             ).first
+            if save_btn.count() == 0:
+                save_btn = page.locator(
+                    "button[aria-label='Save'], button.btn-dark-ot:has-text('Save'), button:text-is('Save')"
+                ).first
             if save_btn.is_visible(timeout=5000):
                 save_btn.click(timeout=5000, force=True)
+                try:
+                    skill_input.wait_for(state="hidden", timeout=8000)
+                except Exception:
+                    log.warning("Key skills drawer did not close after clicking Save.")
+                    return False
                 page.wait_for_timeout(ACTION_DELAY_MS)
-                log.info("Key skills updated and saved successfully.")
+                # Verify saved tags read back on the live profile page
+                live_text = page.evaluate("""() => {
+                  const hdr = [...document.querySelectorAll('span, h2, h3')].find(
+                    el => el.children.length === 0 && /^Key skills$/i.test((el.textContent||'').trim()) && !el.closest('[class*="quick-link"]')
+                  );
+                  if (!hdr) return '';
+                  let box = hdr.parentElement;
+                  for (let i = 0; i < 4 && box; i++) {
+                    if ((box.innerText||'').length > 60) return box.innerText.toLowerCase();
+                    box = box.parentElement;
+                  }
+                  return '';
+                }""") or ""
+                matched = [s for s in skills_list if s.strip().lower().split(" (")[0] in live_text]
+                if live_text and len(matched) == 0:
+                    log.warning("Key skills save clicked, but none of the target skills appeared on reload.")
+                    return False
+                log.info(
+                    f"Key skills updated and verified ({len(matched)}/{len(skills_list)} matched on page)."
+                )
                 return True
+            log.warning("Key skills Save button not found.")
         except Exception as exc:
             log.warning(f"Could not update Key skills automatically: {exc}")
         return False
@@ -1086,7 +1206,8 @@ def _run_production_locked(args) -> bool:
     )
 
     will_apply = (AUTO_APPLY_ENABLED_ENV or args.apply_only) and not args.skip_apply
-    if not will_apply and ((args.skip_resume and args.skip_headline) or (args.skip_headline and not updater.resume_path)):
+    has_profile_extras = bool(os.getenv("PROFILE_SUMMARY", "").strip() or os.getenv("KEY_SKILLS", "").strip())
+    if not will_apply and not has_profile_extras and ((args.skip_resume and args.skip_headline) or (args.skip_headline and not updater.resume_path)):
         log.error("No update action selected. Configure a resume path or enable the headline/auto-apply update.")
         return False
 
@@ -1118,6 +1239,12 @@ def _run_production_locked(args) -> bool:
             log.info("Dry run completed. No profile changes were saved.")
             return True
         log.info("Naukri Profile Auto-Updater completed successfully.")
+        write_daily_digest(updater, success=True)
+        try:
+            import outreach_helper
+            outreach_helper.generate_outreach_pack(BASE_DIR)
+        except Exception as exc:
+            log.debug(f"Outreach helper skipped: {exc}")
         toast_msg = "All requested Naukri profile updates were verified successfully."
         if updater.apply_stats:
             applied_now = updater.apply_stats.get("applied_this_run", 0)
@@ -1134,6 +1261,7 @@ def _run_production_locked(args) -> bool:
             state["last_status"] = "PARTIAL" if updater.resume_completed or updater.headline_completed else "FAILED"
             save_state(state)
         log.error(f"Update did not complete after {attempts_used} attempt(s). Review the logs and screenshots above.")
+        write_daily_digest(updater, success=False)
         send_windows_notification(
             title="Naukri Updater Alert",
             message=f"Profile update did not complete after {attempts_used} attempt(s). Check logs/ for details.",
